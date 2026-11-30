@@ -27,19 +27,30 @@ describe('Electron classroom network observer', () => {
     const stream = Promise.withResolvers<{ bufferedData: string }>();
     contents.debugger.streamResponse = stream.promise;
     const requestId = 'streamed-presentation';
+    const url =
+      'https://changjiang.yuketang.cn/api/v3/lesson/presentation/fetch?presentation_id=presentation-1';
+    const sendCommand = vi.spyOn(contents.debugger, 'sendCommand');
+    contents.debugger.emit('message', {}, 'Network.requestWillBeSent', {
+      requestId,
+      request: { url },
+    });
+    expect(sendCommand).toHaveBeenCalledWith('Network.streamResourceContent', {
+      requestId,
+    });
     contents.debugger.emit('message', {}, 'Network.responseReceived', {
       requestId,
       type: 'Fetch',
-      response: {
-        url: 'https://changjiang.yuketang.cn/api/v3/lesson/presentation/fetch?presentation_id=presentation-1',
-        status: 200,
-        mimeType: 'application/json',
-      },
+      response: { url, status: 200, mimeType: 'application/json' },
+    });
+    contents.debugger.emit('message', {}, 'Network.dataReceived', {
+      requestId,
+      dataLength: prefix.length,
     });
     for (const bytes of [rest.subarray(0, 1), rest.subarray(1)]) {
       contents.debugger.emit('message', {}, 'Network.dataReceived', {
         requestId,
         data: bytes.toString('base64'),
+        dataLength: bytes.length,
       });
     }
     contents.debugger.emit('message', {}, 'Network.loadingFinished', {

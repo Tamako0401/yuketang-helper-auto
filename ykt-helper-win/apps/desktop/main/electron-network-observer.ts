@@ -18,6 +18,7 @@ interface CdpRequestMetadata {
   method: string;
   url: string;
   body: string | null;
+  stream?: ResponseBodyStream;
 }
 
 interface CdpResponseMetadata {
@@ -33,6 +34,7 @@ interface ResponseBodyStream {
   buffered: Promise<Buffer | null>;
   chunks: Buffer[];
   byteLength: number;
+  receivedBytes: number;
   overflowed: boolean;
 }
 
@@ -40,6 +42,7 @@ interface CdpMessage {
   requestId?: string;
   type?: string;
   encodedDataLength?: number;
+  dataLength?: number;
   data?: string;
   request?: { method?: string; url?: string; postData?: string };
   response?: {
@@ -200,19 +203,25 @@ export class ElectronNetworkObserver {
     if (!requestId) return;
 
     if (method === 'Network.requestWillBeSent') {
-      this.#cdpRequests.set(requestId, {
+      const url = params.request?.url ?? '';
+      const request: CdpRequestMetadata = {
         method: params.request?.method ?? 'GET',
-        url: params.request?.url ?? '',
+        url,
         body: params.request?.postData ?? null,
-      });
+      };
+      if (this.lessonCollector && isLessonDataResponseUrl(url)) {
+        request.stream = this.startResponseStream(requestId);
+      }
+      this.#cdpRequests.set(requestId, request);
       return;
     }
 
     if (method === 'Network.responseReceived') {
       const response = params.response;
       if (!response) return;
+      const request = this.#cdpRequests.get(requestId);
       const metadata: CdpResponseMetadata = {
-        url: response.url ?? this.#cdpRequests.get(requestId)?.url ?? '',
+        url: response.url ?? request?.url ?? '',
         status: response.status ?? 0,
         mimeType: response.mimeType ?? '',
         resourceType: params.type ?? 'Other',
@@ -225,11 +234,9 @@ export class ElectronNetworkObserver {
         metadata.status < 300
       ) {
         const isReport = isClassroomReportUrl(metadata.url);
-        if (
-          isTextResponse(metadata) &&
-          (isReport || isPresentationResponseUrl(metadata.url))
-        ) {
-          metadata.stream = this.startResponseStream(requestId);
+        if (isTextResponse(metadata) && isLessonDataResponseUrl(metadata.url)) {
+          metadata.stream =
+            request?.stream ?? this.startResponseStream(requestId);
         }
         if (metadata.resourceType === 'Image' || isReport) {
           await this.lessonCollector.observeHttp({
@@ -246,6 +253,7 @@ export class ElectronNetworkObserver {
 
     if (method === 'Network.dataReceived') {
       const stream = this.#cdpResponses.get(requestId)?.stream;
+      if (stream) stream.receivedBytes += params.dataLength ?? 0;
       if (stream && params.data && !stream.overflowed) {
         stream.byteLength += Buffer.byteLength(params.data, 'base64');
         if (stream.byteLength > STREAMED_BODY_LIMIT) {
@@ -363,7 +371,13 @@ export class ElectronNetworkObserver {
           : null,
       )
       .catch(() => null);
-    return { buffered, chunks: [], byteLength: 0, overflowed: false };
+    return {
+      buffered,
+      chunks: [],
+      byteLength: 0,
+      receivedBytes: 0,
+      overflowed: false,
+    };
   }
 
   private async readResponseBody(
@@ -379,7 +393,7 @@ export class ElectronNetworkObserver {
       if (buffered) {
         const byteLength = buffered.length + stream.byteLength;
         if (byteLength > STREAMED_BODY_LIMIT) return;
-        if (byteLength > 0) {
+        if (byteLength > 0 && byteLength === stream.receivedBytes) {
           return Buffer.concat(
             [buffered, ...stream.chunks],
             byteLength,
@@ -404,8 +418,7 @@ export class ElectronNetworkObserver {
     if (!isTextResponse(response)) return;
     const neededByLessonCollector =
       this.lessonCollector !== undefined &&
-      (isPresentationResponseUrl(response.url) ||
-        isClassroomReportUrl(response.url) ||
+      (isLessonDataResponseUrl(response.url) ||
         isProblemSubmissionResponseUrl(response.url));
     if (!this.#deepCapture && !neededByLessonCollector) return;
 
@@ -476,8 +489,12 @@ export class ElectronNetworkObserver {
   }
 }
 
-function isPresentationResponseUrl(value: string): boolean {
-  return value.includes('presentation') && value.includes('fetch');
+function isLessonDataResponseUrl(value: string): boolean {
+  const pathname = URL.parse(value)?.pathname ?? '';
+  return (
+    (pathname.includes('presentation') && pathname.includes('fetch')) ||
+    isClassroomReportResponse(pathname)
+  );
 }
 
 function isClassroomReportUrl(value: string): boolean {
