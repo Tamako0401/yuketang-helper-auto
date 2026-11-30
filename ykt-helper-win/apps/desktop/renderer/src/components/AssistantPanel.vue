@@ -196,6 +196,8 @@ const logs = ref<readonly LogRow[]>([]);
 const noticeToasts = ref<readonly NoticeToast[]>([]);
 const entries = ref<NetworkEntry[]>([]);
 const collectingLessonId = ref('');
+const connectingLesson = ref(false);
+const collectingLessonMessage = '已打开官方课堂，正在收集题目与课件';
 const answerDraft = ref('');
 const validation = ref<ValidationResult>();
 const submissionMessage = ref('');
@@ -216,6 +218,8 @@ const seenAvailableProblems = new Set<string>();
 const scheduledProblems = new Map<string, ReturnType<typeof setTimeout>>();
 const slideSelectionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let automationTimer: ReturnType<typeof setInterval> | undefined;
+let collectionTimer: ReturnType<typeof setTimeout> | undefined;
+let lessonSelectionVersion = 0;
 let automationRunning = false;
 let lastAutoJoinAt = 0;
 let nextNoticeToastId = 1;
@@ -224,6 +228,11 @@ const seenNotices = new Map<string, number>();
 
 const selectedLesson = computed(() =>
   lessons.value.find((lesson) => lesson.id === selectedLessonId.value),
+);
+const selectedLessonLabel = computed(() =>
+  selectedLessonId.value
+    ? selectedLesson.value?.title || `课堂 ${selectedLessonId.value}`
+    : '未选择课堂',
 );
 
 const selectedProblem = computed(() =>
@@ -406,6 +415,7 @@ onMounted(async () => {
 onUnmounted(() => {
   subscriptions.forEach((unsubscribe) => unsubscribe());
   if (automationTimer) clearInterval(automationTimer);
+  clearTimeout(collectionTimer);
   for (const timer of scheduledProblems.values()) clearTimeout(timer);
   for (const timer of slideSelectionTimers.values()) clearTimeout(timer);
 });
@@ -415,6 +425,7 @@ watch(
   async () => {
     selectedLessonId.value = '';
     collectingLessonId.value = '';
+    clearTimeout(collectionTimer);
     aiSlideContextId.value = '';
     problems.value = [];
     presentations.value = [];
@@ -462,6 +473,7 @@ watch(selectedSlideId, () => {
 });
 
 async function loadWorkspace(): Promise<void> {
+  const environment = props.environment;
   clearMessages();
   const failed: string[] = [];
   const [
@@ -473,10 +485,11 @@ async function loadWorkspace(): Promise<void> {
   ] = await Promise.allSettled([
     window.yuketang.getSettings(),
     window.yuketang.listAiProfiles(),
-    window.yuketang.getUser(props.environment),
+    window.yuketang.getUser(environment),
     window.yuketang.listLessons(),
     window.yuketang.getNetworkSnapshot(),
   ]);
+  if (props.environment !== environment) return;
 
   if (settingsResult.status === 'fulfilled') {
     applySettings(settingsResult.value);
@@ -487,7 +500,7 @@ async function loadWorkspace(): Promise<void> {
   else failed.push('用户信息');
   if (lessonResult.status === 'fulfilled') {
     lessons.value = lessonResult.value;
-    if (!selectedLessonId.value) {
+    if (!selectedLessonId.value && !connectingLesson.value) {
       selectedLessonId.value =
         lessonResult.value.find((lesson) => lesson.status === 'active')?.id ??
         lessonResult.value[0]?.id ??
@@ -510,18 +523,25 @@ async function loadWorkspace(): Promise<void> {
 }
 
 async function refreshClassroom(): Promise<void> {
+  const environment = props.environment;
   await run('refresh', async () => {
     const [nextUser] = await Promise.all([
-      window.yuketang.refreshUser(props.environment),
-      window.yuketang.refreshLessons(props.environment),
+      window.yuketang.refreshUser(environment),
+      window.yuketang.refreshLessons(environment),
     ]);
     const nextLessons = await window.yuketang.listLessons();
+    if (props.environment !== environment) return;
     user.value = nextUser;
     lessons.value = nextLessons;
-    selectedLessonId.value =
-      nextLessons.find((lesson) => lesson.status === 'active')?.id ??
-      nextLessons[0]?.id ??
-      '';
+    if (
+      !connectingLesson.value &&
+      !nextLessons.some((lesson) => lesson.id === selectedLessonId.value)
+    ) {
+      selectedLessonId.value =
+        nextLessons.find((lesson) => lesson.status === 'active')?.id ??
+        nextLessons[0]?.id ??
+        '';
+    }
     const activeCount = nextLessons.filter(
       (lesson) => lesson.status === 'active',
     ).length;
@@ -539,25 +559,52 @@ async function refreshClassroom(): Promise<void> {
 }
 
 async function connectLesson(): Promise<void> {
-  if (!selectedLessonId.value) return;
-  await run('connect', async () => {
-    await window.yuketang.connectLesson(
-      props.environment,
-      selectedLessonId.value,
-    );
-    connectedLessonIds.add(selectedLessonId.value);
-    collectingLessonId.value = selectedLessonId.value;
-    infoMessage.value = '已打开官方课堂，正在收集题目与课件';
-    await loadLessonData();
-  });
+  const lessonId = selectedLessonId.value;
+  if (!lessonId || connectingLesson.value) return;
+  const environment = props.environment;
+  const selectionVersion = lessonSelectionVersion;
+  connectingLesson.value = true;
+  try {
+    await run('connect', async () => {
+      await window.yuketang.connectLesson(environment, lessonId);
+      connectedLessonIds.add(lessonId);
+      if (selectionVersion !== lessonSelectionVersion) return;
+      // Opening the official tab can change the browser's environment mid-call.
+      selectedLessonId.value = lessonId;
+      collectingLessonId.value = lessonId;
+      infoMessage.value = collectingLessonMessage;
+      clearTimeout(collectionTimer);
+      collectionTimer = setTimeout(() => {
+        if (
+          selectedLessonId.value === lessonId &&
+          collectingLessonId.value === lessonId &&
+          infoMessage.value === collectingLessonMessage
+        ) {
+          infoMessage.value =
+            '暂未收到题目或课件。课堂有新内容时会继续同步，也可重新连接。';
+        }
+      }, 20_000);
+      await loadLessonData();
+    });
+  } finally {
+    connectingLesson.value = false;
+  }
 }
 
 async function loadLessonData(): Promise<void> {
-  if (!selectedLessonId.value) return;
+  const lessonId = selectedLessonId.value;
+  if (!lessonId) return;
+  const environment = props.environment;
   const [nextProblems, nextPresentations] = await Promise.all([
-    window.yuketang.listProblems(selectedLessonId.value),
-    window.yuketang.listPresentations(selectedLessonId.value),
+    window.yuketang.listProblems(lessonId),
+    window.yuketang.listPresentations(lessonId),
   ]);
+  if (
+    selectedLessonId.value !== lessonId ||
+    props.environment !== environment
+  ) {
+    return;
+  }
   problems.value = nextProblems;
   presentations.value = nextPresentations;
   if (!nextProblems.some((problem) => problem.id === selectedProblemId.value)) {
@@ -574,15 +621,17 @@ async function loadLessonData(): Promise<void> {
     selectedPresentationId.value = nextPresentations[0]?.id ?? '';
   }
   if (
-    collectingLessonId.value === selectedLessonId.value &&
+    collectingLessonId.value === lessonId &&
     (nextProblems.length > 0 || nextPresentations.length > 0)
   ) {
     infoMessage.value = `已同步 ${nextPresentations.length} 份课件、${nextProblems.length} 道题目`;
     collectingLessonId.value = '';
+    clearTimeout(collectionTimer);
   }
 }
 
 function setLesson(id: string): void {
+  lessonSelectionVersion++;
   selectedLessonId.value = id;
   selectedPresentationId.value = '';
   selectedSlideId.value = '';
@@ -1705,7 +1754,7 @@ function clamp(value: number, min: number, max: number): number {
       <header class="panel-header">
         <div>
           <strong>助手面板</strong>
-          <span>{{ selectedLesson?.title || '未选择课堂' }}</span>
+          <span>{{ selectedLessonLabel }}</span>
         </div>
         <button type="button" class="quiet-button" @click="emit('toggle')">
           收起
@@ -1787,10 +1836,10 @@ function clamp(value: number, min: number, max: number): number {
           <button
             type="button"
             class="primary-button full-width"
-            :disabled="!selectedLessonId || busy === 'connect'"
+            :disabled="!selectedLessonId || connectingLesson"
             @click="connectLesson"
           >
-            {{ busy === 'connect' ? '正在连接' : '连接所选课堂' }}
+            {{ connectingLesson ? '正在连接' : '连接所选课堂' }}
           </button>
 
           <div class="section-divider">

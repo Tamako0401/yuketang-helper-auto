@@ -26,12 +26,21 @@ interface CdpResponseMetadata {
   mimeType: string;
   resourceType: string;
   headers: Readonly<Record<string, string>>;
+  stream?: ResponseBodyStream;
+}
+
+interface ResponseBodyStream {
+  buffered: Promise<Buffer | null>;
+  chunks: Buffer[];
+  byteLength: number;
+  overflowed: boolean;
 }
 
 interface CdpMessage {
   requestId?: string;
   type?: string;
   encodedDataLength?: number;
+  data?: string;
   request?: { method?: string; url?: string; postData?: string };
   response?: {
     url?: string;
@@ -46,7 +55,10 @@ interface CdpMessage {
 }
 
 const LAB_BODY_LIMIT = 64 * 1024;
-const COLLECTOR_BODY_LIMIT = 2 * 1024 * 1024;
+// Keep a bounded cache for responses that complete before streaming can start.
+const COLLECTOR_BODY_LIMIT = 32 * 1024 * 1024;
+const NETWORK_BUFFER_LIMIT = 64 * 1024 * 1024;
+const STREAMED_BODY_LIMIT = 64 * 1024 * 1024;
 
 export class ElectronNetworkObserver {
   readonly #requests = new Map<number, RequestMetadata>();
@@ -137,6 +149,9 @@ export class ElectronNetworkObserver {
       void this.handleDebuggerMessage(method, params as CdpMessage);
     });
     this.contents.debugger.on('detach', (_event, reason) => {
+      this.#cdpRequests.clear();
+      this.#cdpResponses.clear();
+      this.#webSockets.clear();
       this.#deepCapture = false;
       if (!this.#manualDetach) {
         this.#deepCaptureError = `深度捕获已断开：${reason}`;
@@ -196,7 +211,7 @@ export class ElectronNetworkObserver {
     if (method === 'Network.responseReceived') {
       const response = params.response;
       if (!response) return;
-      const metadata = {
+      const metadata: CdpResponseMetadata = {
         url: response.url ?? this.#cdpRequests.get(requestId)?.url ?? '',
         status: response.status ?? 0,
         mimeType: response.mimeType ?? '',
@@ -207,25 +222,58 @@ export class ElectronNetworkObserver {
       if (
         this.lessonCollector &&
         metadata.status >= 200 &&
-        metadata.status < 300 &&
-        (metadata.resourceType === 'Image' ||
-          isClassroomReportUrl(metadata.url))
+        metadata.status < 300
       ) {
-        await this.lessonCollector.observeHttp({
-          url: metadata.url,
-          statusCode: metadata.status,
-          body: '',
-          contextId: String(this.contents.id),
-          resourceType: metadata.resourceType,
-        });
+        const isReport = isClassroomReportUrl(metadata.url);
+        if (
+          isTextResponse(metadata) &&
+          (isReport || isPresentationResponseUrl(metadata.url))
+        ) {
+          metadata.stream = this.startResponseStream(requestId);
+        }
+        if (metadata.resourceType === 'Image' || isReport) {
+          await this.lessonCollector.observeHttp({
+            url: metadata.url,
+            statusCode: metadata.status,
+            body: '',
+            contextId: String(this.contents.id),
+            resourceType: metadata.resourceType,
+          });
+        }
       }
       return;
     }
 
-    if (method === 'Network.loadingFinished') {
-      await this.captureResponseBody(requestId, params.encodedDataLength ?? 0);
+    if (method === 'Network.dataReceived') {
+      const stream = this.#cdpResponses.get(requestId)?.stream;
+      if (stream && params.data && !stream.overflowed) {
+        stream.byteLength += Buffer.byteLength(params.data, 'base64');
+        if (stream.byteLength > STREAMED_BODY_LIMIT) {
+          stream.overflowed = true;
+          stream.chunks.length = 0;
+        } else {
+          stream.chunks.push(Buffer.from(params.data, 'base64'));
+        }
+      }
+      return;
+    }
+
+    if (
+      method === 'Network.loadingFinished' ||
+      method === 'Network.loadingFailed'
+    ) {
+      const request = this.#cdpRequests.get(requestId);
+      const response = this.#cdpResponses.get(requestId);
       this.#cdpRequests.delete(requestId);
       this.#cdpResponses.delete(requestId);
+      if (method === 'Network.loadingFinished' && response) {
+        await this.captureResponseBody(
+          requestId,
+          request,
+          response,
+          params.encodedDataLength ?? 0,
+        );
+      }
       return;
     }
 
@@ -306,12 +354,54 @@ export class ElectronNetworkObserver {
     }
   }
 
+  private startResponseStream(requestId: string): ResponseBodyStream {
+    const buffered = this.contents.debugger
+      .sendCommand('Network.streamResourceContent', { requestId })
+      .then((result: { bufferedData?: string }) =>
+        typeof result.bufferedData === 'string'
+          ? Buffer.from(result.bufferedData, 'base64')
+          : null,
+      )
+      .catch(() => null);
+    return { buffered, chunks: [], byteLength: 0, overflowed: false };
+  }
+
+  private async readResponseBody(
+    requestId: string,
+    stream: ResponseBodyStream | undefined,
+    encodedDataLength: number,
+  ): Promise<string | undefined> {
+    if (stream) {
+      // The command returns bytes received before streaming, even when some
+      // dataReceived events arrive before its reply.
+      const buffered = await stream.buffered;
+      if (stream.overflowed) return;
+      if (buffered) {
+        const byteLength = buffered.length + stream.byteLength;
+        if (byteLength > STREAMED_BODY_LIMIT) return;
+        if (byteLength > 0) {
+          return Buffer.concat(
+            [buffered, ...stream.chunks],
+            byteLength,
+          ).toString('utf8');
+        }
+      }
+    }
+    if (encodedDataLength > COLLECTOR_BODY_LIMIT) return;
+    const result = (await this.contents.debugger.sendCommand(
+      'Network.getResponseBody',
+      { requestId },
+    )) as { body?: string; base64Encoded?: boolean };
+    return result.base64Encoded ? undefined : result.body;
+  }
+
   private async captureResponseBody(
     requestId: string,
+    request: CdpRequestMetadata | undefined,
+    response: CdpResponseMetadata,
     encodedDataLength: number,
   ): Promise<void> {
-    const response = this.#cdpResponses.get(requestId);
-    if (!response || !isTextResponse(response, encodedDataLength)) return;
+    if (!isTextResponse(response)) return;
     const neededByLessonCollector =
       this.lessonCollector !== undefined &&
       (isPresentationResponseUrl(response.url) ||
@@ -320,24 +410,27 @@ export class ElectronNetworkObserver {
     if (!this.#deepCapture && !neededByLessonCollector) return;
 
     try {
-      const result = (await this.contents.debugger.sendCommand(
-        'Network.getResponseBody',
-        { requestId },
-      )) as { body?: string; base64Encoded?: boolean };
-      if (!result.body || result.base64Encoded) return;
+      const body = await this.readResponseBody(
+        requestId,
+        response.stream,
+        encodedDataLength,
+      );
+      if (!body) return;
 
-      const request = this.#cdpRequests.get(requestId);
       await this.lessonCollector?.observeHttp({
         url: response.url,
         statusCode: response.status,
-        body: result.body,
+        body,
         ...(request
           ? { method: request.method, requestBody: request.body }
           : {}),
         contextId: String(this.contents.id),
         resourceType: response.resourceType,
       });
-      if (this.#deepCapture && encodedDataLength <= LAB_BODY_LIMIT) {
+      if (
+        this.#deepCapture &&
+        Buffer.byteLength(body, 'utf8') <= LAB_BODY_LIMIT
+      ) {
         this.recorder.addHttp({
           source: 'browser',
           phase: 'body',
@@ -349,7 +442,7 @@ export class ElectronNetworkObserver {
           durationMs: null,
           requestHeaders: {},
           responseHeaders: response.headers,
-          body: result.body,
+          body,
           error: null,
         });
       }
@@ -364,7 +457,7 @@ export class ElectronNetworkObserver {
     try {
       this.contents.debugger.attach('1.3');
       await this.contents.debugger.sendCommand('Network.enable', {
-        maxTotalBufferSize: 8 * 1024 * 1024,
+        maxTotalBufferSize: NETWORK_BUFFER_LIMIT,
         maxResourceBufferSize: COLLECTOR_BODY_LIMIT,
         maxPostDataSize: LAB_BODY_LIMIT,
       });
@@ -403,13 +496,9 @@ function isProblemSubmissionResponseUrl(value: string): boolean {
   }
 }
 
-function isTextResponse(
-  response: CdpResponseMetadata,
-  encodedDataLength: number,
-): boolean {
+function isTextResponse(response: CdpResponseMetadata): boolean {
   return (
     ['XHR', 'Fetch'].includes(response.resourceType) &&
-    encodedDataLength <= COLLECTOR_BODY_LIMIT &&
     /json|text|javascript|xml/i.test(response.mimeType)
   );
 }
